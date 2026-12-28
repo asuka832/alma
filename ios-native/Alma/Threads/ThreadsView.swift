@@ -1645,7 +1645,7 @@ struct ThreadsView: View {
     }
 
     private var threadList: some View {
-        almaListBody.cut()
+        let base = almaListBody.cut()
         // In an iPad's sidebar the system's glass panel is the background.
         .background {
             if !split {
@@ -1891,6 +1891,7 @@ struct ThreadsView: View {
         .toolbar(removing: narrowBar && columns != .detailOnly && !toolsBeside ? .sidebarToggle : nil)
         .background(RailProbe(rail: $rail))
         .cut()
+        return base
         .modifier(ListTop(apart: inSidebar) {
             // Chrome above the list: a phone's header, an iPad's faces and
             // titles, and while refreshing the spinner in the room it opens
@@ -1922,6 +1923,7 @@ struct ThreadsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { listTop = $0 }
         })
         .pageSheet(isPresented: $quotaShown, size: .tall) { QuotaSheet() }
+        .cut()
         .sheet(item: Binding(get: { app.pendingShare }, set: { if $0 == nil { app.pendingShare = nil } })) { p in
             ShareTargetSheet(payload: p) { id in placeShare(p, in: id) }
         }
