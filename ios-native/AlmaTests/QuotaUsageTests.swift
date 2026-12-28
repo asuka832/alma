@@ -53,6 +53,92 @@ final class QuotaUsageTests: XCTestCase {
         XCTAssertFalse(QuotaAccount.isLow(10.6))
     }
 
+    func testGlancePicksOneLoginPerVendorUnlessPinned() {
+        let accounts = QuotaAccount.sorted([
+            Self.account("cash", "gateway", [], ["balance": "$3.20"]),
+            Self.account("x", "openai", [Self.window("Weekly", 104)]),
+            Self.account("c", "claude", [Self.window("5 hours", 1), Self.window("7 days", 80)]),
+            Self.account("work", "anthropic", [Self.window("Weekly", 42.5)]),
+            Self.account("tie", "claude", [Self.window("Weekly", 42.5)]),
+            Self.account("words", "grok", [Self.window("Credit", 0, ["text": "12 left"])]),
+        ].compactMap(QuotaAccount.init))
+        let auto = QuotaAccount.glance(accounts, pins: [])
+        XCTAssertEqual(auto.map(\.id), ["work", "x"])
+        XCTAssertEqual(auto.compactMap(\.glanceFigure), ["58%", "0%"])
+        XCTAssertEqual(QuotaAccount.glance(accounts, pins: ["missing", "words"]), auto)
+        let pinned = QuotaAccount.glance(accounts, pins: ["work", "c", "cash", "missing"])
+        XCTAssertEqual(pinned.map(\.id), ["c", "work", "cash"])
+        XCTAssertEqual(pinned.compactMap(\.glanceFigure), ["20%", "58%", "$3.20"])
+        XCTAssertTrue(QuotaAccount.glance([], pins: ["c"]).isEmpty)
+    }
+
+    func testQuotaSwitchesAndPinsSurviveRelaunchAndStayScoped() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = QuotaDisplay(defaults: defaults)
+        var settings = AppSettings(nil)
+        XCTAssertTrue(display.shows(.chats, settings: settings))
+        XCTAssertTrue(display.shows(.herdr, settings: settings))
+        display.chats = false
+        XCTAssertFalse(display.shows(.chats, settings: settings))
+        XCTAssertTrue(display.shows(.herdr, settings: settings))
+        display.model("a").togglePin("id")
+        XCTAssertTrue(display.model("b").pins.isEmpty)
+        let again = QuotaDisplay(defaults: defaults)
+        XCTAssertFalse(again.chats)
+        XCTAssertEqual(again.model("a").pins, ["id"])
+        again.chats = true
+        again.herdr = false
+        settings.hiddenFeatures = Feature.setting(.quota, shown: false, in: ["boards"])
+        XCTAssertFalse(again.shows(.chats, settings: settings))
+        XCTAssertFalse(again.shows(.herdr, settings: settings))
+        settings.hiddenFeatures = Feature.setting(.quota, shown: true, in: settings.hiddenFeatures)
+        XCTAssertTrue(again.shows(.chats, settings: settings))
+        XCTAssertFalse(again.shows(.herdr, settings: settings))
+        again.model("a").togglePin("id")
+        XCTAssertTrue(QuotaDisplay(defaults: defaults).model("a").pins.isEmpty)
+        again.model("a").togglePin("id")
+        MacScope.forget("a", defaults: defaults)
+        again.forget("a")
+        XCTAssertTrue(again.model("a").pins.isEmpty)
+    }
+
+    func testHomeAndPageShareFiguresAndOnlyRefreshOnRequest() async throws {
+        let a = Self.account("c", "claude", [Self.window("5 hours", 80)])
+        let b = StatsBackend([["accounts": .array([a])], ["accounts": []]])
+        let api = AlmaAPI(backend: b)
+        let display = QuotaDisplay()
+        let model = display.model("a")
+        XCTAssertTrue(model.glance.isEmpty)
+        let first = Task { await model.follow { api } }
+        let second = Task { await display.model("a").follow { api } }
+        defer { first.cancel(); second.cancel() }
+        for _ in 0 ..< 100 where model.state == .loading { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(b.asked, ["GET /api/quotas"])
+        XCTAssertEqual(model.glance.first?.glanceFigure, "20%")
+        XCTAssertTrue(display.model("b").glance.isEmpty)
+        await model.load(api, refresh: true)
+        XCTAssertTrue(model.glance.isEmpty)
+        XCTAssertEqual(b.asked.last, "POST /api/quotas/refresh")
+    }
+
+    func testSlowHomeReadCannotUndoManualRefresh() async throws {
+        let stale = Self.account("c", "claude", [Self.window("Weekly", 94)])
+        let fresh = Self.account("c", "claude", [Self.window("Weekly", 2)])
+        let gate = AsyncStream<Void>.makeStream()
+        let backend = StatsBackend([["accounts": .array([stale])], ["accounts": .array([fresh])]], holdRead: gate.stream)
+        let api = AlmaAPI(backend: backend)
+        let model = QuotaModel()
+        let read = Task { await model.load(api) }
+        for _ in 0 ..< 100 where backend.asked.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        await model.load(api, refresh: true)
+        gate.continuation.finish()
+        await read.value
+        XCTAssertEqual(backend.asked, ["GET /api/quotas", "POST /api/quotas/refresh"])
+        XCTAssertEqual(model.glance.first?.glanceFigure, "98%")
+    }
+
     func testWindowsReadTheirNamesAndFigures() throws {
         let a = try read(Self.account("a", "agy", [
             Self.window("5 hours", 12.6, ["group": "Gemini", "resetsAt": "2026-12-28T09:30:00Z"]),
@@ -212,7 +298,11 @@ private final class StatsBackend: Backend, @unchecked Sendable {
     private var _asked: [String] = []
     private var _status = 200
 
-    init(_ answers: [JSONValue]) { self.answers = answers }
+    private let holdRead: AsyncStream<Void>?
+    init(_ answers: [JSONValue], holdRead: AsyncStream<Void>? = nil) {
+        self.answers = answers
+        self.holdRead = holdRead
+    }
     var asked: [String] { lock.withLock { _asked } }
     var status: Int {
         get { lock.withLock { _status } }
@@ -225,6 +315,7 @@ private final class StatsBackend: Backend, @unchecked Sendable {
             _asked.append("\(method) \(path)")
             return (answers.count > 1 ? answers.removeFirst() : answers.first ?? [:], _status)
         }
+        if method == "GET", let holdRead { for await _ in holdRead {} }
         let json: JSONValue = status == 200 ? answer : ["error": "no"]
         return HTTPResponse(status: status, headers: ["content-type": "application/json"], body: json.encoded())
     }

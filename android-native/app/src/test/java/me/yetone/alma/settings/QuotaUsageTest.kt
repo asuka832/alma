@@ -6,16 +6,21 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.yetone.alma.networking.AlmaApi
+import me.yetone.alma.networking.AppSettings
 import me.yetone.alma.networking.Backend
 import me.yetone.alma.networking.BackendSocket
 import me.yetone.alma.networking.HttpResponse
 import me.yetone.alma.relay.RelayResponseHead
 import me.yetone.alma.relay.TunnelBody
 import me.yetone.alma.support.JsonValue
+import me.yetone.alma.support.KeyValue
+import me.yetone.alma.support.PairingScoped
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -61,6 +66,99 @@ class QuotaUsageTest {
         assertEquals(0.0, read(account("a", "grok", window("Month", 104))).left!!, 1e-9)
         assertTrue(QuotaAccount.isLow(10.4))
         assertFalse(QuotaAccount.isLow(10.6))
+    }
+
+    @Test fun glancePicksOneLoginPerVendorUnlessPinned() {
+        val accounts = QuotaAccount.sorted(listOf(
+            account("cash", "gateway", more = mapOf("balance" to "$3.20")),
+            account("x", "openai", window("Weekly", 104)),
+            account("c", "claude", window("5 hours", 1), window("7 days", 80)),
+            account("work", "anthropic", window("Weekly", 42.5)),
+            account("tie", "claude", window("Weekly", 42.5)),
+            account("words", "grok", window("Credit", 0, "text" to "12 left")),
+        ).map(::read))
+        val auto = QuotaAccount.glance(accounts, emptySet())
+        assertEquals(listOf("work", "x"), auto.map { it.id })
+        assertEquals(listOf("58%", "0%"), auto.map { it.glanceFigure })
+        assertEquals(auto, QuotaAccount.glance(accounts, setOf("missing", "words")))
+        val pinned = QuotaAccount.glance(accounts, setOf("work", "c", "cash", "missing"))
+        assertEquals(listOf("c", "work", "cash"), pinned.map { it.id })
+        assertEquals(listOf("20%", "58%", "$3.20"), pinned.map { it.glanceFigure })
+        assertTrue(QuotaAccount.glance(emptyList(), setOf("c")).isEmpty())
+    }
+
+    private class Memory : KeyValue {
+        private val data = mutableMapOf<String, String>()
+        override fun get(key: String) = data[key]
+        override fun set(key: String, value: String?) { if (value == null) data.remove(key) else data[key] = value }
+        override fun contains(key: String) = data.containsKey(key)
+    }
+
+    @Test fun quotaSwitchesAndPinsSurviveRelaunchAndStayScoped() {
+        val prefs = Memory()
+        val display = QuotaDisplay(prefs)
+        val settings = AppSettings.from(null)
+        val chats = QuotaDisplay.Home.Chats
+        val herdr = QuotaDisplay.Home.Herdr
+        assertTrue(display.shows(chats, settings))
+        assertTrue(display.shows(herdr, settings))
+        display.show(chats, false)
+        assertFalse(display.shows(chats, settings))
+        assertTrue(display.shows(herdr, settings))
+        display.model("a").togglePin("id")
+        assertTrue(display.model("b").pins.isEmpty())
+        val again = QuotaDisplay(prefs)
+        assertFalse(again.chats)
+        assertEquals(setOf("id"), again.model("a").pins)
+        again.show(chats, true)
+        again.show(herdr, false)
+        val hidden = settings.copy(hiddenFeatures = Feature.setting(Feature.Quota, false, listOf("boards")))
+        assertFalse(again.shows(chats, hidden))
+        assertFalse(again.shows(herdr, hidden))
+        val shown = hidden.copy(hiddenFeatures = Feature.setting(Feature.Quota, true, hidden.hiddenFeatures))
+        assertTrue(again.shows(chats, shown))
+        assertFalse(again.shows(herdr, shown))
+        again.model("a").togglePin("id")
+        assertTrue(QuotaDisplay(prefs).model("a").pins.isEmpty())
+        assertTrue(PairingScoped.QUOTA_PINS in PairingScoped.keys)
+    }
+
+    @Test fun homeAndPageShareFiguresAndOnlyRefreshOnRequest() = runBlocking {
+        val a = account("c", "claude", window("5 hours", 80))
+        val b = StatsBackend(mapOf("accounts" to listOf(a)), mapOf("accounts" to emptyList<Any>()))
+        val api = AlmaApi(b)
+        val display = QuotaDisplay(Memory())
+        val store = display.model("a")
+        assertTrue(store.glance.isEmpty())
+        val first = launch { store.follow { api } }
+        val second = launch { display.model("a").follow { api } }
+        try {
+            repeat(100) { if (store.state == FigureState.Loading) delay(10) }
+            assertEquals(listOf("GET /api/quotas"), b.asked)
+            assertEquals("20%", store.glance.single().glanceFigure)
+            assertTrue(display.model("b").glance.isEmpty())
+            store.load(api, refresh = true)
+            assertTrue(store.glance.isEmpty())
+            assertEquals("POST /api/quotas/refresh", b.asked.last())
+        } finally {
+            first.cancel()
+            second.cancel()
+        }
+    }
+
+    @Test fun slowHomeReadCannotUndoManualRefresh() = runBlocking {
+        val stale = account("c", "claude", window("Weekly", 94))
+        val fresh = account("c", "claude", window("Weekly", 2))
+        val gate = CompletableDeferred<Unit>()
+        val backend = StatsBackend(mapOf("accounts" to listOf(stale)), mapOf("accounts" to listOf(fresh)), holdRead = gate)
+        val api = AlmaApi(backend)
+        val store = QuotaStore()
+        val read = launch(start = CoroutineStart.UNDISPATCHED) { store.load(api) }
+        store.load(api, refresh = true)
+        gate.complete(Unit)
+        read.join()
+        assertEquals(listOf("GET /api/quotas", "POST /api/quotas/refresh"), backend.asked)
+        assertEquals("98%", store.glance.single().glanceFigure)
     }
 
     @Test fun windowsReadTheirNamesAndFigures() {
@@ -174,7 +272,7 @@ class QuotaUsageTest {
 }
 
 /** Hands its answers out in turn; the last one stays. */
-private class StatsBackend(vararg answers: Map<String, Any?>) : Backend {
+private class StatsBackend(vararg answers: Map<String, Any?>, private val holdRead: CompletableDeferred<Unit>? = null) : Backend {
     private var left = answers.toList()
     val asked = CopyOnWriteArrayList<String>()
     @Volatile var status = 200
@@ -185,6 +283,7 @@ private class StatsBackend(vararg answers: Map<String, Any?>) : Backend {
         asked += "$method $path"
         val a = left.first()
         if (left.size > 1) left = left.drop(1)
+        if (method == "GET") holdRead?.await()
         return HttpResponse(status, emptyMap(), JsonValue.wrap(if (status == 200) a else mapOf("error" to "no")).encoded())
     }
 
