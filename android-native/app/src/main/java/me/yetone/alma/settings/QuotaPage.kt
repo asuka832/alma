@@ -148,6 +148,62 @@ internal data class QuotaAccount(
             return count.groupBy { it.group }.values.map { g -> g.minOf { it.left ?: 100.0 } }.maxOrNull()
         }
 
+    /** One named window group with a calculable remaining share. */
+    data class Pool(val name: String, val left: Double)
+
+    /** One entry in the home glance bar: either a whole account or one of its pools. */
+    data class GlanceItem(
+        val id: String,
+        val account: QuotaAccount,
+        val group: String?,
+        val left: Double?,
+        val figure: String,
+        val groupLabel: String?,
+    ) {
+        val isLow: Boolean get() = left?.let(QuotaAccount::isLow) == true
+
+        val accessibilityText: String
+            get() = listOf(account.name, account.login, group.orEmpty(), figure)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+    }
+
+    fun pinKey(group: String): String = poolPinKey(id, group)
+
+    /**
+     * Tightest percentage left within one named group, using the same
+     * one-model exclusion rule as [left].
+     */
+    fun leftInGroup(group: String): Double? {
+        val shares = windows.filter { it.group == group && it.left != null }
+        val count = shares.filter { !it.ofOneModel }.ifEmpty { shares }
+        return count.minOfOrNull { it.left ?: 100.0 }
+    }
+
+    /** Named window groups with a calculable share, in window display order. */
+    val pools: List<Pool>
+        get() {
+            val seen = mutableSetOf<String>()
+            val out = mutableListOf<Pool>()
+            for (w in windows) {
+                if (w.group.isBlank() || !seen.add(w.group)) continue
+                val left = leftInGroup(w.group) ?: continue
+                out += Pool(w.group, left)
+            }
+            return out
+        }
+
+    val hasMultiplePools: Boolean get() = pools.size > 1
+
+    /**
+     * Show a per-pool pin button when the account has multiple calculable pools,
+     * or when this pool was already pinned (so the user can still unpin it).
+     */
+    fun canPinPool(group: String, pins: Set<String>): Boolean {
+        if (group.isBlank() || leftInGroup(group) == null) return false
+        return hasMultiplePools || pinKey(group) in pins
+    }
+
     val glanceFigure: String?
         get() = left?.let { "${it.roundToInt()}%" } ?: balance.ifEmpty { null }
 
@@ -191,13 +247,90 @@ internal data class QuotaAccount(
                 .flatMap { v -> once.filter { it.vendor == v } }
         }
 
+        const val POOL_PIN_SEPARATOR = "::"
+
+        fun poolPinKey(accountId: String, group: String): String = "$accountId$POOL_PIN_SEPARATOR$group"
+
+        /** Short, quiet label for a pinned pool in the compact glance bar. */
+        fun shortPoolLabel(group: String, allGroups: List<String> = emptyList()): String {
+            fun tokens(raw: String): List<String> {
+                val words = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.toMutableList()
+                val drop = setOf("models", "model", "pool", "quota")
+                while (words.size > 1 && words.last().lowercased() in drop) {
+                    words.removeAt(words.lastIndex)
+                }
+                val merged = mutableListOf<String>()
+                var i = 0
+                while (i < words.size) {
+                    val w = words[i]
+                    if (merged.isNotEmpty() && i + 1 < words.size && (w == "&" || w.lowercased() == "and")) {
+                        merged[merged.lastIndex] = "${merged.last()}/${words[i + 1]}"
+                        i += 2
+                    } else {
+                        merged += w
+                        i += 1
+                    }
+                }
+                return merged
+            }
+
+            val maxLen = 12
+            var words = tokens(group)
+            var text = words.joinToString(" ")
+            if (text.length > maxLen && allGroups.size > 1) {
+                val siblingTokens = allGroups.map(::tokens)
+                val minWords = siblingTokens.minOfOrNull { it.size } ?: 0
+                var shared = 0
+                while (shared + 1 < minWords) {
+                    val head = siblingTokens[0][shared].lowercased()
+                    if (siblingTokens.all { it[shared].lowercased() == head }) {
+                        shared += 1
+                    } else {
+                        break
+                    }
+                }
+                if (shared > 0 && words.size > shared) {
+                    words = words.drop(shared)
+                    text = words.joinToString(" ")
+                }
+            }
+            if (text.length > maxLen) {
+                return text.take(maxLen - 1).trimEnd() + "…"
+            }
+            return text
+        }
+
         /** In API order, as on desktop. Balances only by request, with
          * automatic selection again if all pinned logins disappeared. */
-        fun glance(accounts: List<QuotaAccount>, pins: Set<String>): List<QuotaAccount> {
-            val pinned = accounts.filter { it.id in pins && it.glanceFigure != null }
+        fun glance(accounts: List<QuotaAccount>, pins: Set<String>): List<GlanceItem> {
+            val pinned = mutableListOf<GlanceItem>()
+            for (account in accounts) {
+                val figure = account.glanceFigure
+                if (account.id in pins && figure != null) {
+                    pinned += GlanceItem(account.id, account, group = null, left = account.left, figure = figure, groupLabel = null)
+                }
+                val pools = account.pools
+                val allNames = pools.map { it.name }
+                for (pool in pools) {
+                    val key = account.pinKey(pool.name)
+                    if (key !in pins) continue
+                    pinned += GlanceItem(
+                        id = key,
+                        account = account,
+                        group = pool.name,
+                        left = pool.left,
+                        figure = "${pool.left.roundToInt()}%",
+                        groupLabel = shortPoolLabel(pool.name, allNames),
+                    )
+                }
+            }
             if (pinned.isNotEmpty()) return pinned
             return accounts.filter { it.left != null }.groupBy { it.vendor }.values
                 .map { group -> group.maxBy { it.left!! } }
+                .mapNotNull { a ->
+                    val figure = a.glanceFigure ?: return@mapNotNull null
+                    GlanceItem(a.id, a, group = null, left = a.left, figure = figure, groupLabel = null)
+                }
         }
 
         internal fun instant(iso: String?): Instant? =
@@ -273,7 +406,7 @@ internal class QuotaStore(
     private var fetchedAt: Long? = null
     var pins by mutableStateOf(prefs?.get(pinsKey)?.let { JsonValue.parse(it)?.array }?.mapNotNull { it.string }.orEmpty().toSet())
         private set
-    val glance: List<QuotaAccount>
+    val glance: List<QuotaAccount.GlanceItem>
         get() = if (state == FigureState.Ready) QuotaAccount.glance(accounts, pins) else emptyList()
 
     fun togglePin(id: String) {
@@ -341,8 +474,8 @@ internal fun QuotaGlanceBar(
     if (!app.quotaDisplay.shows(home, app.settings)) return
     val store = app.quotaDisplay.model(computer ?: app.pairing?.id)
     QuotaWatch(store, if (active) app.api(computer) else null)
-    val accounts = store.glance
-    if (accounts.isEmpty()) return
+    val items = store.glance
+    if (items.isEmpty()) return
     Row(
         modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("quota.glance").clickable(role = Role.Button, onClick = open),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -354,20 +487,22 @@ internal fun QuotaGlanceBar(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            for (account in accounts) {
-                val low = account.left?.let { QuotaAccount.isLow(it) } == true
-                val figure = account.glanceFigure.orEmpty()
+            for (item in items) {
+                val low = item.isLow
                 Row(
                     Modifier.clearAndSetSemantics {
-                        contentDescription = listOf(account.name, account.login, figure).filter { it.isNotEmpty() }.joinToString(" ")
+                        contentDescription = item.accessibilityText
                     },
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (AgentKind.of(account.vendor) != null) AgentGlyph(account.vendor, Theme.Text.primary, 15.dp)
-                    else T(account.name, IosFont.footnote, Theme.Text.primary, maxLines = 1)
+                    if (AgentKind.of(item.account.vendor) != null) AgentGlyph(item.account.vendor, Theme.Text.primary, 15.dp)
+                    else T(item.account.name, IosFont.footnote, Theme.Text.primary, maxLines = 1)
+                    item.groupLabel?.let { label ->
+                        T(label, IosFont.caption, Theme.Text.secondary, maxLines = 1)
+                    }
                     if (low) Sym("exclamationmark.circle", IosFont.footnote, Theme.Status.failed)
-                    T(figure, IosFont.footnote.copy(fontFeatureSettings = tabular, fontWeight = FontWeight.Medium),
+                    T(item.figure, IosFont.footnote.copy(fontFeatureSettings = tabular, fontWeight = FontWeight.Medium),
                         if (low) Theme.Status.failed else Theme.Text.primary, maxLines = 1)
                 }
             }
@@ -379,7 +514,7 @@ internal fun QuotaGlanceBar(
 @Composable
 private fun QuotaOptions(app: AppModel, shown: Boolean) {
     val display = app.quotaDisplay
-    IosSection(footer = "Pin accounts to show them on both lists. With no pins, each provider shows the account with the most quota left.") {
+    IosSection(footer = "Pin accounts or model groups to show them on both lists. With no pins, each provider shows the account with the most quota left.") {
         IosRow(contentPadding = SettingsGrid.controlRowPadding, modifier = Modifier.testTag("quota.show")) {
             T("Show Quota Left", IosFont.body, Theme.Text.primary, Modifier.weight(1f))
             IosToggle(shown, { Haptics.selection(); app.setFeature(Feature.Quota, it) })
@@ -530,9 +665,35 @@ private fun QuotaAccountRow(account: QuotaAccount, times: FigureTimes, store: Qu
             }
         }
         account.windows.forEachIndexed { i, w ->
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (w.group.isNotEmpty() && (i == 0 || account.windows[i - 1].group != w.group)) {
-                    T(w.group, IosFont.footnote, Theme.Text.secondary, maxLines = 1)
+            val startsGroup = w.group.isNotEmpty() && (i == 0 || account.windows[i - 1].group != w.group)
+            val pinnable = startsGroup && account.canPinPool(w.group, store.pins)
+            Column(verticalArrangement = Arrangement.spacedBy(if (pinnable) 4.dp else 10.dp)) {
+                if (startsGroup) {
+                    if (pinnable) {
+                        val pinKey = account.pinKey(w.group)
+                        val pinned = pinKey in store.pins
+                        val target = "${account.login.ifEmpty { account.name }} · ${w.group}"
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            T(w.group, IosFont.footnote, Theme.Text.secondary, Modifier.weight(1f), maxLines = 1)
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                Modifier.size(width = 44.dp, height = 32.dp).testTag("quota.pin.$pinKey").clickable(role = Role.Button) {
+                                    Haptics.selection()
+                                    store.togglePin(pinKey)
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val action = L10n.tr(if (pinned) "Unpin" else "Pin")
+                                Sym(
+                                    if (pinned) "pin.fill" else "pin", 13.dp,
+                                    if (pinned) Theme.accent else Theme.Text.secondary,
+                                    contentDescription = "$action $target",
+                                )
+                            }
+                        }
+                    } else {
+                        T(w.group, IosFont.footnote, Theme.Text.secondary, maxLines = 1)
+                    }
                 }
                 QuotaWindowLine(w, times)
             }

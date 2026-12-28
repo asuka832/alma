@@ -110,6 +110,118 @@ struct QuotaAccount: Identifiable, Equatable, Sendable {
         return order.flatMap { v in list.filter { $0.vendor == v } }
     }
 
+    /// One named window group with a calculable remaining share.
+    struct Pool: Equatable, Sendable {
+        let name: String
+        let left: Double
+    }
+
+    /// One entry in the home glance bar: either a whole account or one of its pools.
+    struct GlanceItem: Identifiable, Equatable, Sendable {
+        let id: String
+        let account: QuotaAccount
+        let group: String?
+        let left: Double?
+        let figure: String
+        let groupLabel: String?
+
+        var isLow: Bool { left.map(QuotaAccount.isLow) ?? false }
+
+        var accessibilityText: String {
+            [account.name, account.login, group ?? "", figure].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+    }
+
+    static let poolPinSeparator = "::"
+
+    static func poolPinKey(accountId: String, group: String) -> String {
+        "\(accountId)\(poolPinSeparator)\(group)"
+    }
+
+    func pinKey(forGroup group: String) -> String {
+        Self.poolPinKey(accountId: id, group: group)
+    }
+
+    /// Tightest percentage left within one named group, using the same
+    /// one-model exclusion rule as `left`.
+    func leftInGroup(_ group: String) -> Double? {
+        let shares = windows.filter { $0.group == group && $0.left != nil }
+        let whole = shares.filter { !$0.ofOneModel }
+        let count = whole.isEmpty ? shares : whole
+        return count.compactMap(\.left).min()
+    }
+
+    /// Named window groups with a calculable share, in window display order.
+    var pools: [Pool] {
+        var seen = Set<String>()
+        var out: [Pool] = []
+        for w in windows {
+            let trimmed = w.group.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(w.group).inserted, let left = leftInGroup(w.group) else { continue }
+            out.append(Pool(name: w.group, left: left))
+        }
+        return out
+    }
+
+    var hasMultiplePools: Bool { pools.count > 1 }
+
+    /// Show a per-pool pin button when the account has multiple calculable pools,
+    /// or when this pool was already pinned (so the user can still unpin it).
+    func canPinPool(_ group: String, pins: Set<String>) -> Bool {
+        guard !group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, leftInGroup(group) != nil else { return false }
+        return hasMultiplePools || pins.contains(pinKey(forGroup: group))
+    }
+
+    /// Short, quiet label for a pinned pool in the compact glance bar.
+    static func shortPoolLabel(_ group: String, among allGroups: [String] = []) -> String {
+        func tokens(_ raw: String) -> [String] {
+            var words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+            let drop: Set<String> = ["models", "model", "pool", "quota"]
+            while words.count > 1, let last = words.last, drop.contains(last.lowercased()) {
+                words.removeLast()
+            }
+            var merged: [String] = []
+            var i = 0
+            while i < words.count {
+                let w = words[i]
+                if !merged.isEmpty, i + 1 < words.count, w == "&" || w.lowercased() == "and" {
+                    merged[merged.count - 1] += "/\(words[i + 1])"
+                    i += 2
+                } else {
+                    merged.append(w)
+                    i += 1
+                }
+            }
+            return merged
+        }
+
+        let maxLen = 12
+        var words = tokens(group)
+        var text = words.joined(separator: " ")
+        if text.count > maxLen, allGroups.count > 1 {
+            let siblingTokens = allGroups.map(tokens)
+            let minWords = siblingTokens.map(\.count).min() ?? 0
+            var shared = 0
+            while shared + 1 < minWords {
+                let head = siblingTokens[0][shared].lowercased()
+                if siblingTokens.allSatisfy({ $0[shared].lowercased() == head }) {
+                    shared += 1
+                } else {
+                    break
+                }
+            }
+            if shared > 0, words.count > shared {
+                words = Array(words.dropFirst(shared))
+                text = words.joined(separator: " ")
+            }
+        }
+        if text.count > maxLen {
+            let cut = String(text.prefix(maxLen - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return cut + "…"
+        }
+        return text
+    }
+
     var glanceFigure: String? {
         if let left { return "\(Int(left.rounded()))%" }
         return balance.isEmpty ? nil : balance
@@ -117,15 +229,37 @@ struct QuotaAccount: Identifiable, Equatable, Sendable {
 
     /// The API already delivers vendor order. Like quotaChosen on desktop,
     /// use balances only by request and fall back if all pins disappeared.
-    static func glance(_ accounts: [QuotaAccount], pins: Set<String>) -> [QuotaAccount] {
-        let pinned = accounts.filter { pins.contains($0.id) && $0.glanceFigure != nil }
+    static func glance(_ accounts: [QuotaAccount], pins: Set<String>) -> [GlanceItem] {
+        var pinned: [GlanceItem] = []
+        for account in accounts {
+            if pins.contains(account.id), let figure = account.glanceFigure {
+                pinned.append(GlanceItem(id: account.id, account: account, group: nil, left: account.left, figure: figure, groupLabel: nil))
+            }
+            let pools = account.pools
+            let allNames = pools.map(\.name)
+            for pool in pools {
+                let key = account.pinKey(forGroup: pool.name)
+                guard pins.contains(key) else { continue }
+                pinned.append(GlanceItem(
+                    id: key,
+                    account: account,
+                    group: pool.name,
+                    left: pool.left,
+                    figure: "\(Int(pool.left.rounded()))%",
+                    groupLabel: shortPoolLabel(pool.name, among: allNames)
+                ))
+            }
+        }
         if !pinned.isEmpty { return pinned }
         var best: [String: QuotaAccount] = [:]
         for a in accounts {
             guard let left = a.left, left > (best[a.vendor]?.left ?? -1) else { continue }
             best[a.vendor] = a
         }
-        return accounts.filter { best[$0.vendor]?.id == $0.id }
+        return accounts.compactMap { a in
+            guard best[a.vendor]?.id == a.id, let figure = a.glanceFigure else { return nil }
+            return GlanceItem(id: a.id, account: a, group: nil, left: a.left, figure: figure, groupLabel: nil)
+        }
     }
 }
 
@@ -229,7 +363,7 @@ final class QuotaModel {
         else { defaults.set(pins.sorted(), forKey: pinsKey) }
     }
 
-    var glance: [QuotaAccount] {
+    var glance: [QuotaAccount.GlanceItem] {
         state == .ready ? QuotaAccount.glance(accounts, pins: pins) : []
     }
 
@@ -304,16 +438,16 @@ struct QuotaGlanceBar: View {
     var body: some View {
         if app.quotaDisplay.shows(home, settings: app.settings) {
             let model = app.quotaDisplay.model(computer ?? app.pairing?.id)
-            let accounts = model.glance
+            let items = model.glance
             VStack(spacing: 0) {
-                if !accounts.isEmpty {
+                if !items.isEmpty {
                     Button(action: open) {
                         HStack(spacing: 8) {
                             Text("Quota Left").foregroundStyle(Theme.Text.secondary).fixedSize()
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 14) {
-                                    ForEach(accounts) { account in
-                                        mark(account)
+                                    ForEach(items) { item in
+                                        mark(item)
                                     }
                                 }
                             }
@@ -328,9 +462,7 @@ struct QuotaGlanceBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text("Quota Left"))
-                    .accessibilityValue(Text(verbatim: accounts.map {
-                        [$0.name, $0.login, $0.glanceFigure ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
-                    }.joined(separator: ", ")))
+                    .accessibilityValue(Text(verbatim: items.map(\.accessibilityText).joined(separator: ", ")))
                     .accessibilityIdentifier("quota.glance")
                 }
             }
@@ -338,16 +470,21 @@ struct QuotaGlanceBar: View {
         }
     }
 
-    private func mark(_ account: QuotaAccount) -> some View {
-        let low = account.left.map(QuotaAccount.isLow) ?? false
+    private func mark(_ item: QuotaAccount.GlanceItem) -> some View {
+        let low = item.isLow
         return HStack(spacing: 4) {
-            if AgentKind(rawValue: account.vendor) != nil {
-                AgentGlyph(agent: account.vendor, base: 15)
+            if AgentKind(rawValue: item.account.vendor) != nil {
+                AgentGlyph(agent: item.account.vendor, base: 15)
             } else {
-                Text(verbatim: account.name)
+                Text(verbatim: item.account.name)
+            }
+            if let label = item.groupLabel {
+                Text(verbatim: label)
+                    .font(.caption)
+                    .foregroundStyle(Theme.Text.secondary)
             }
             if low { Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.Status.failed) }
-            Text(verbatim: account.glanceFigure ?? "").monospacedDigit().fontWeight(.medium)
+            Text(verbatim: item.figure).monospacedDigit().fontWeight(.medium)
                 .foregroundStyle(low ? Theme.Status.failed : Theme.Text.primary)
         }
         .foregroundStyle(Theme.Text.primary)
@@ -392,7 +529,7 @@ struct QuotaPage: View {
             Toggle("Herdr home", isOn: $display.herdr)
                 .disabled(!shown).accessibilityIdentifier("quota.herdr")
         } footer: {
-            Text("Pin accounts to show them on both lists. With no pins, each provider shows the account with the most quota left.")
+            Text("Pin accounts or model groups to show them on both lists. With no pins, each provider shows the account with the most quota left.")
         }
         .toggleStyle(.almaSwitch)
     }
@@ -473,9 +610,34 @@ private struct QuotaAccountRows: View {
                 }
             }
             ForEach(Array(account.windows.enumerated()), id: \.offset) { i, w in
-                VStack(alignment: .leading, spacing: 10) {
-                    if !w.group.isEmpty, i == 0 || account.windows[i - 1].group != w.group {
-                        Text(verbatim: w.group).font(.footnote).foregroundStyle(Theme.Text.secondary)
+                let startsGroup = !w.group.isEmpty && (i == 0 || account.windows[i - 1].group != w.group)
+                let pinnable = startsGroup && account.canPinPool(w.group, pins: model.pins)
+                VStack(alignment: .leading, spacing: pinnable ? 4 : 10) {
+                    if startsGroup {
+                        if pinnable {
+                            let pinKey = account.pinKey(forGroup: w.group)
+                            let pinned = model.pins.contains(pinKey)
+                            let target = [account.login.isEmpty ? account.name : account.login, w.group].joined(separator: " · ")
+                            HStack(spacing: 8) {
+                                Text(verbatim: w.group).font(.footnote).foregroundStyle(Theme.Text.secondary).lineLimit(1)
+                                Spacer(minLength: 8)
+                                Button {
+                                    Haptics.selection()
+                                    model.togglePin(pinKey)
+                                } label: {
+                                    Image(systemName: pinned ? "pin.fill" : "pin")
+                                        .font(.footnote)
+                                        .foregroundStyle(pinned ? Theme.accent : Theme.Text.secondary)
+                                        .frame(width: 44, height: 32).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(pinned ? "Unpin" : "Pin")
+                                .accessibilityValue(Text(verbatim: target))
+                                .accessibilityIdentifier("quota.pin.\(pinKey)")
+                            }
+                        } else {
+                            Text(verbatim: w.group).font(.footnote).foregroundStyle(Theme.Text.secondary)
+                        }
                     }
                     QuotaWindowLine(window: w)
                 }
